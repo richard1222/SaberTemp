@@ -1,0 +1,315 @@
+#include "vitals.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+
+/* ---------------- overclock.txt ---------------- */
+
+int st_oc_parse(const char *text, StOcInfo *out) {
+    long vals[2];
+    int n = 0;
+    const char *p;
+    if (!out) return 0;
+    out->present = 0;
+    out->parsed = 0;
+    out->core_mhz = 0;
+    out->mem_mhz = 0;
+    if (!text) return 0;
+    out->present = 1;
+    p = text;
+    while (*p && n < 2) {
+        char *end;
+        long v;
+        /* skip separators: whitespace, commas, labels like "core:" are
+         * NOT skipped - a label means the number after it still counts
+         * only if it is a bare value; strtol handles leading spaces. */
+        while (*p && (isspace((unsigned char)*p) || *p == ','))
+            p++;
+        if (!*p) break;
+        v = strtol(p, &end, 10);
+        if (end == p) {
+            /* not a number here: bail out, this file is not the
+             * plain two-value format we understand */
+            return 0;
+        }
+        if (v < 50 || v > 5000) return 0;  /* implausible clock */
+        vals[n++] = v;
+        p = end;
+    }
+    if (n != 2) return 0;
+    out->core_mhz = (int)vals[0];
+    out->mem_mhz = (int)vals[1];
+    out->parsed = 1;
+    return 1;
+}
+
+/* ---------------- formatting ---------------- */
+
+int st_temp_f(int celsius) {
+    /* C*9/5+32 with rounding, no float needed */
+    int n = celsius * 9;
+    int q = (n >= 0) ? (n + 2) / 5 : (n - 2) / 5;
+    return q + 32;
+}
+
+void st_fmt_bytes(uint64_t bytes, char *buf, size_t cap) {
+    static const char *units[] = { "B", "KB", "MB", "GB", "TB" };
+    uint64_t v = bytes;
+    int u = 0;
+    if (!buf || cap == 0) return;
+    while (v >= 1024 && u < 4) { v = (v + 512) / 1024; u++; }
+    if (u == 0) {
+        snprintf(buf, cap, "%llu B", (unsigned long long)bytes);
+        return;
+    }
+    /* one decimal: recompute with remainder for a stable display */
+    {
+        uint64_t div = 1;
+        int i;
+        uint64_t whole, frac;
+        for (i = 0; i < u; i++) div *= 1024;
+        whole = bytes / div;
+        frac = (bytes % div) * 10 / div;
+        snprintf(buf, cap, "%llu.%llu %s",
+                 (unsigned long long)whole, (unsigned long long)frac,
+                 units[u]);
+    }
+}
+
+void st_fmt_uptime(uint64_t secs, char *buf, size_t cap) {
+    uint64_t d, h, m, s;
+    if (!buf || cap == 0) return;
+    d = secs / 86400; h = (secs % 86400) / 3600;
+    m = (secs % 3600) / 60; s = secs % 60;
+    if (d > 0)
+        snprintf(buf, cap, "%llud %02llu:%02llu:%02llu",
+                 (unsigned long long)d, (unsigned long long)h,
+                 (unsigned long long)m, (unsigned long long)s);
+    else
+        snprintf(buf, cap, "%02llu:%02llu:%02llu",
+                 (unsigned long long)h, (unsigned long long)m,
+                 (unsigned long long)s);
+}
+
+void st_fmt_hms(uint64_t secs, char *buf, size_t cap) {
+    uint64_t h, m, s;
+    if (!buf || cap == 0) return;
+    h = secs / 3600; m = (secs % 3600) / 60; s = secs % 60;
+    if (h > 0)
+        snprintf(buf, cap, "%llu:%02llu:%02llu",
+                 (unsigned long long)h, (unsigned long long)m,
+                 (unsigned long long)s);
+    else
+        snprintf(buf, cap, "%llu:%02llu",
+                 (unsigned long long)m, (unsigned long long)s);
+}
+
+/* ---------------- stress tracking ---------------- */
+
+const char *st_mode_name(StStressMode m) {
+    switch (m) {
+    case ST_MODE_CPU: return "CPU";
+    case ST_MODE_RSX: return "RSX";
+    default: return "COMBINED";
+    }
+}
+
+const char *st_verdict_name(StVerdict v) {
+    switch (v) {
+    case ST_VERDICT_COMPLETED: return "COMPLETED";
+    case ST_VERDICT_USER: return "STOPPED BY USER";
+    case ST_VERDICT_ABORT_TEMP: return "ABORTED-TEMP";
+    case ST_VERDICT_ABORT_SENSOR: return "ABORTED-SENSOR";
+    default: return "NONE";
+    }
+}
+
+void st_stress_init(StStressTrack *t) {
+    if (!t) return;
+    t->peak_cpu = -1;
+    t->peak_rsx = -1;
+    t->peak_fan = -1;
+    t->warn = 0;
+    t->samples = 0;
+    t->fail_streak = 0;
+}
+
+StFeedResult st_stress_feed(StStressTrack *t, int cpu_ok, int cpu_c,
+                            int rsx_ok, int rsx_c, int fan_pct) {
+    if (!t) return ST_FEED_ABORT_SENSOR;
+    if (!cpu_ok || !rsx_ok) {
+        t->fail_streak++;
+        if (t->fail_streak >= ST_SENSOR_FAIL_LIMIT)
+            return ST_FEED_ABORT_SENSOR;
+        return ST_FEED_OK;
+    }
+    t->fail_streak = 0;
+    t->samples++;
+    if (t->peak_cpu < 0 || cpu_c > t->peak_cpu) t->peak_cpu = cpu_c;
+    if (t->peak_rsx < 0 || rsx_c > t->peak_rsx) t->peak_rsx = rsx_c;
+    if (fan_pct >= 0 && (t->peak_fan < 0 || fan_pct > t->peak_fan))
+        t->peak_fan = fan_pct;
+    if (cpu_c >= ST_TEMP_WARN_C || rsx_c >= ST_TEMP_WARN_C)
+        t->warn = 1;
+    if (cpu_c >= ST_TEMP_ABORT_C || rsx_c >= ST_TEMP_ABORT_C)
+        return ST_FEED_ABORT_TEMP;
+    return ST_FEED_OK;
+}
+
+uint32_t st_elapsed(uint32_t start_s, uint32_t now_s) {
+    if (now_s < start_s) return 0;   /* clock stepped back: never negative */
+    return now_s - start_s;
+}
+
+int st_time_done(uint32_t start_s, uint32_t now_s, uint32_t duration_s) {
+    return st_elapsed(start_s, now_s) >= duration_s;
+}
+
+/* ---------------- game-session log ---------------- */
+
+void st_game_parse(const char *text, StGameSession *out) {
+    /* accumulate the current session; each START resets it, and the
+     * last session in the file is the one reported */
+    uint32_t cur_start = 0, cur_end = 0;
+    long long sum_cpu = 0, sum_rsx = 0;
+    int count = 0, pk_cpu = -1, pk_rsx = -1, complete = 0, in_session = 0;
+    const char *p;
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->peak_cpu = -1;
+    out->peak_rsx = -1;
+    if (!text) return;
+    p = text;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        char line[96];
+        if (len >= sizeof(line)) len = sizeof(line) - 1;
+        memcpy(line, p, len);
+        line[len] = 0;
+        if (strncmp(line, "STG START ", 10) == 0) {
+            cur_start = (uint32_t)strtoul(line + 10, NULL, 10);
+            cur_end = 0;
+            sum_cpu = sum_rsx = 0;
+            count = 0; pk_cpu = pk_rsx = -1;
+            complete = 0; in_session = 1;
+        } else if (strncmp(line, "STG END ", 8) == 0) {
+            /* END marks completeness only: session duration is the
+             * span between the first and last SAMPLE timestamps */
+            if (in_session) complete = 1;
+        } else if (strncmp(line, "STG ", 4) == 0) {
+            char *end;
+            uint32_t ts;
+            long c, r;
+            ts = (uint32_t)strtoul(line + 4, &end, 10);
+            if (end != line + 4) {
+                c = strtol(end, &end, 10);
+                r = strtol(end, &end, 10);
+                /* plausible sensor values only */
+                if (c >= 0 && c <= 130 && r >= 0 && r <= 130) {
+                    if (!in_session) {
+                        /* samples without a START marker: treat the
+                         * first sample as an implicit session start */
+                        in_session = 1;
+                        cur_start = ts;
+                        cur_end = 0; complete = 0;
+                        sum_cpu = sum_rsx = 0; count = 0;
+                        pk_cpu = pk_rsx = -1;
+                    }
+                    count++;
+                    sum_cpu += c; sum_rsx += r;
+                    if (pk_cpu < 0 || c > pk_cpu) pk_cpu = (int)c;
+                    if (pk_rsx < 0 || r > pk_rsx) pk_rsx = (int)r;
+                    if (ts > cur_end) cur_end = ts;
+                }
+            }
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+    if (count > 0) {
+        out->found = 1;
+        out->complete = complete;
+        out->start_ts = cur_start;
+        out->end_ts = cur_end;
+        out->duration_s = (cur_end >= cur_start) ? (cur_end - cur_start) : 0;
+        out->peak_cpu = pk_cpu;
+        out->peak_rsx = pk_rsx;
+        out->avg_cpu = (int)((sum_cpu + count / 2) / count);
+        out->avg_rsx = (int)((sum_rsx + count / 2) / count);
+        out->samples = count;
+    }
+}
+
+/* ---------------- HDD speed ---------------- */
+
+uint32_t st_speed_x100(uint64_t bytes, uint64_t elapsed_ms) {
+    long double v;
+    if (bytes == 0 || elapsed_ms == 0) return 0;
+    v = (long double)bytes * 100000.0L / (long double)elapsed_ms / 1048576.0L;
+    if (v > 4294967295.0L) return 4294967295u;
+    return (uint32_t)(v + 0.5L);
+}
+
+void st_fmt_speed(uint32_t speed_x100, char *buf, size_t cap) {
+    if (!buf || cap == 0) return;
+    snprintf(buf, cap, "%lu.%02lu MB/s",
+             (unsigned long)(speed_x100 / 100),
+             (unsigned long)(speed_x100 % 100));
+}
+
+/* ---------------- system check ---------------- */
+
+const char *st_chk_name(StChkStatus s) {
+    switch (s) {
+    case ST_CHK_OK: return "OK";
+    case ST_CHK_INFO: return "INFO";
+    case ST_CHK_WARN: return "WARN";
+    default: return "n/a";
+    }
+}
+
+StChkStatus st_chk_temps(int cpu_c, int rsx_c) {
+    if (cpu_c < 0 || rsx_c < 0) return ST_CHK_NA;
+    if (cpu_c >= ST_TEMP_WARN_C || rsx_c >= ST_TEMP_WARN_C) return ST_CHK_WARN;
+    return ST_CHK_OK;
+}
+
+StChkStatus st_chk_fan(int fan_pct, int policy_known) {
+    if (fan_pct < 0) return ST_CHK_NA;
+    (void)policy_known;
+    return ST_CHK_OK;   /* a live, changing speed reading = fan responding */
+}
+
+StChkStatus st_chk_hdd_space(uint64_t free_b, uint64_t total_b, int known) {
+    if (!known || total_b == 0) return ST_CHK_NA;
+    /* WARN at or below 10% free, per the health-check brief */
+    if (free_b * 10 <= total_b) return ST_CHK_WARN;
+    return ST_CHK_OK;
+}
+
+StChkStatus st_chk_hdd_speed(uint32_t read_x100, uint32_t write_x100, int measured) {
+    if (!measured) return ST_CHK_NA;
+    (void)read_x100; (void)write_x100;
+    return ST_CHK_INFO;  /* speeds are reported, not graded: no honest threshold */
+}
+
+StChkStatus st_chk_firmware(int identified) {
+    return identified ? ST_CHK_INFO : ST_CHK_NA;
+}
+
+StChkStatus st_chk_overclock(const StOcInfo *oc) {
+    if (!oc || !oc->present) return ST_CHK_INFO;  /* stock clocks: fine, informational */
+    if (!oc->parsed) return ST_CHK_WARN;          /* file exists but unreadable values */
+    return ST_CHK_INFO;
+}
+
+StChkStatus st_chk_network(int has_ip) {
+    if (has_ip < 0) return ST_CHK_NA;
+    return has_ip ? ST_CHK_OK : ST_CHK_WARN;
+}
+
+StChkStatus st_chk_memory(int known) {
+    return known ? ST_CHK_INFO : ST_CHK_NA;
+}
