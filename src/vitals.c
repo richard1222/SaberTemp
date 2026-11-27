@@ -242,6 +242,85 @@ void st_game_parse(const char *text, StGameSession *out) {
     }
 }
 
+/* ---------------- boot_plugins.txt editing ---------------- */
+
+/* Length of the line starting at p, excluding the '\n' terminator
+ * and one trailing '\r'. Sets *next to the start of the following
+ * line (or the final NUL). */
+static size_t bootcfg_line_len(const char *p, const char **next) {
+    const char *nl = strchr(p, '\n');
+    const char *end = nl ? nl : p + strlen(p);
+    *next = nl ? nl + 1 : end;
+    if (end > p && end[-1] == '\r') end--;
+    return (size_t)(end - p);
+}
+
+static int bootcfg_line_matches(const char *p, const char *line,
+                                size_t line_len) {
+    size_t want = strlen(line);
+    return line_len == want && memcmp(p, line, want) == 0;
+}
+
+int st_bootcfg_has_line(const char *text, const char *line) {
+    const char *p;
+    if (!text || !line || !*line) return 0;
+    p = text;
+    while (*p) {
+        const char *next;
+        size_t len = bootcfg_line_len(p, &next);
+        if (bootcfg_line_matches(p, line, len)) return 1;
+        p = next;
+    }
+    return 0;
+}
+
+int st_bootcfg_add_line(const char *text, const char *line,
+                        char *out, size_t cap) {
+    size_t tlen, llen, sep, need;
+    if (!text || !line || !*line || !out || cap == 0) return -1;
+    tlen = strlen(text);
+    llen = strlen(line);
+    if (st_bootcfg_has_line(text, line)) {
+        if (tlen + 1 > cap) return -1;
+        memcpy(out, text, tlen + 1);
+        return 0;
+    }
+    sep = (tlen > 0 && text[tlen - 1] != '\n') ? 1 : 0;
+    need = tlen + sep + llen + 1;   /* + the new line's '\n' */
+    if (need + 1 > cap) return -1;
+    memcpy(out, text, tlen);
+    if (sep) out[tlen] = '\n';
+    memcpy(out + tlen + sep, line, llen);
+    out[tlen + sep + llen] = '\n';
+    out[need] = 0;
+    return 1;
+}
+
+int st_bootcfg_remove_line(const char *text, const char *line,
+                           char *out, size_t cap) {
+    const char *p;
+    size_t w = 0;
+    int removed = 0;
+    if (!text || !line || !*line || !out || cap == 0) return -1;
+    p = text;
+    while (*p) {
+        const char *next;
+        size_t len = bootcfg_line_len(p, &next);
+        size_t raw = (size_t)(next - p);   /* line + terminator */
+        if (bootcfg_line_matches(p, line, len)) {
+            removed = 1;                   /* drop every occurrence */
+        } else {
+            if (w + raw + 1 > cap) return -1;
+            memcpy(out + w, p, raw);
+            w += raw;
+        }
+        p = next;
+    }
+    if (w + 1 > cap) return -1;
+    out[w] = 0;
+    return removed ? 1 : 0;
+}
+
 /* ---------------- HDD speed ---------------- */
 
 uint32_t st_speed_x100(uint64_t bytes, uint64_t elapsed_ms) {

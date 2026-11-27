@@ -21,17 +21,24 @@
  * also summarized by the app, and a fresh log per plugin enable is
  * acceptable). All failures are silent - a logger must never disturb
  * the game it watches.
+ *
+ * Build note (v1.01): this PSL1GHT install has no PRX build rules,
+ * so the module glue Sony's SDK generates from SYS_MODULE_INFO /
+ * SYS_MODULE_START / SYS_MODULE_STOP lives in prx_glue.S instead
+ * (module info + the management export entry carrying the start /
+ * stop function ids), the file is linked as a shared ELF at base 0
+ * with prx.ld, and sprx/make_sprx.py converts it to a real PRX
+ * (type 0xFFA4 + SCE PPURELA relocations) before fself wrapping.
+ * Thread create/join/sleep use the sysPrxForUser stubs from the
+ * SDK's liblv2 (the only imported library); everything else is raw
+ * lv2 syscalls, exactly as before.
  */
 #include <sys/prx.h>
-#include <sys/ppu_thread.h>
-#include <sys/timer.h>
+#include <sys/thread.h>
+#include <sys/systime.h>
 #include <ppu-lv2.h>
+#include <stddef.h>
 #include <stdint.h>
-#include <string.h>
-
-SYS_MODULE_INFO(sabertemp, 0, 1, 0);
-SYS_MODULE_START(sabertemp_start);
-SYS_MODULE_STOP(sabertemp_stop);
 
 #define LOG_PATH "/dev_hdd0/tmp/sabertemp_game.log"
 #define LOG_MAX_BYTES (512 * 1024)
@@ -145,7 +152,7 @@ static void log_line(const char *kind, uint64_t ts, int with_temps,
     (void)fs_close(fd);
 }
 
-static void logger_thread(uint64_t arg) {
+static void logger_thread(void *arg) {
     uint64_t ts = 0;
     (void)arg;
     /* bound the log: if it is already large at startup, start fresh */
@@ -171,12 +178,12 @@ static void logger_thread(uint64_t arg) {
         {
             int i;
             for (i = 0; i < SAMPLE_SECONDS && !g_stop; i++)
-                sys_timer_sleep(1);
+                sysSleep(1);
         }
     }
     if (boot_seconds(&ts) == 0)
         log_line("STG END", ts, 0, 0, 0);
-    sys_ppu_thread_exit(0);
+    /* returning exits the thread (sysThreadCreate wrapper) */
 }
 
 int sabertemp_start(size_t args, const void *argp) {
@@ -184,9 +191,9 @@ int sabertemp_start(size_t args, const void *argp) {
     (void)argp;
     g_stop = 0;
     g_thread_created =
-        (sys_ppu_thread_create(&g_thread, logger_thread, 0, 1001,
-                               0x4000, SYS_PPU_THREAD_CREATE_JOINABLE,
-                               "sabertemp_logger") == 0);
+        (sysThreadCreate(&g_thread, logger_thread, NULL, 1001,
+                         0x4000, THREAD_JOINABLE,
+                         (char *)"sabertemp_logger") == 0);
     return SYS_PRX_RESIDENT;
 }
 
@@ -196,7 +203,7 @@ int sabertemp_stop(size_t args, const void *argp) {
     (void)argp;
     g_stop = 1;
     if (g_thread_created) {
-        sys_ppu_thread_join(g_thread, &ret);
+        sysThreadJoin(g_thread, &ret);
         g_thread_created = 0;
     }
     return SYS_PRX_STOP_OK;

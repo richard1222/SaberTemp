@@ -79,10 +79,10 @@ int st_time_done(uint32_t start_s, uint32_t now_s, uint32_t duration_s);
 
 /* ---- game-session log (written by sabertemp.sprx) ----
  * Line format (one per sample, ~10 s apart):
- *   STG <unix_ts> <cpu_c> <rsx_c>
+ *   STG <boot_seconds> <cpu_c> <rsx_c>
  * Session markers:
- *   STG START <unix_ts>
- *   STG END <unix_ts>
+ *   STG START <boot_seconds>
+ *   STG END <boot_seconds>
  * Anything else is ignored (corrupt lines never break parsing). */
 typedef struct {
     int found;          /* a session with at least one sample exists */
@@ -95,6 +95,31 @@ typedef struct {
 } StGameSession;
 /* Parse a whole log file body; reports the LAST session in it. */
 void st_game_parse(const char *text, StGameSession *out);
+
+/* ---- boot_plugins.txt editing (pure text transforms) ----
+ * The Game Temps install/remove actions rewrite
+ * /dev_hdd0/boot_plugins.txt through these: given the file's
+ * current text they produce the new text, byte-preserving apart
+ * from the one line added or removed, so the caller can back the
+ * file up, write the result, read it back and byte-compare. A line
+ * matches when its content - minus one trailing CR, so CRLF files
+ * work - equals the given path exactly (no substring matches). */
+/* 1 when the exact line is present in text, else 0. */
+int st_bootcfg_has_line(const char *text, const char *line);
+/* Write text + line into out. Returns 1 when the line was added,
+ * 0 when it was already present (out = copy of text), -1 on bad
+ * arguments or when out is too small (cap includes the NUL). When
+ * text does not end with a newline, one is inserted before the
+ * new line; the added line always ends with "\n". */
+int st_bootcfg_add_line(const char *text, const char *line,
+                        char *out, size_t cap);
+/* Write text with every occurrence of line removed into out.
+ * Returns 1 when at least one line was removed, 0 when the line
+ * was absent (out = copy of text), -1 on bad arguments or a too
+ * small out. Everything else is preserved byte-for-byte,
+ * including other lines' CRLF endings. */
+int st_bootcfg_remove_line(const char *text, const char *line,
+                           char *out, size_t cap);
 
 /* ---- HDD speed math ---- */
 /* Megabytes per second, 2-decimal fixed point x100 (e.g. 1234 = 12.34).

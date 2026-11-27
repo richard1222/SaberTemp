@@ -5,9 +5,13 @@
  * Game Temps (companion SPRX log) / HDD Check / System Check.
  *
  * The app is read-only outside its own USRDIR with ONE sanctioned
- * exception: the Game Temps setup button copies sabertemp.sprx into
- * /dev_hdd0/plugins (Rich enables it himself in SaberPlugins; this
- * app never edits boot_plugins.txt).
+ * exception: the Game Temps screen installs the companion logger
+ * plugin - it copies sabertemp.sprx into /dev_hdd0/plugins and
+ * adds/removes its line in /dev_hdd0/boot_plugins.txt. That edit
+ * follows the SaberPlugins discipline: the current file is backed
+ * up to USRDIR/backups and readback-verified first, the new text
+ * is written via a temp file + rename, read back and byte-compared,
+ * and restored from the backup on any mismatch.
  *
  * Rendering: Neon Lounge's display stack (native RSX flip of a
  * 1280x720 SDL canvas) and its ui.c primitives, reused unchanged.
@@ -32,6 +36,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 
 #include "display.h"
 #include "ui.h"
@@ -46,6 +52,10 @@
 #define OC_PATH "/dev_hdd0/overclock.txt"
 #define GAME_LOG_PATH "/dev_hdd0/tmp/sabertemp_game.log"
 #define SPRX_DEST "/dev_hdd0/plugins/sabertemp.sprx"
+#define BOOT_PLUGINS_PATH "/dev_hdd0/boot_plugins.txt"
+#define BOOT_BACKUP_DIR   ASSETS "backups"
+#define BOOT_BACKUP_PATH  ASSETS "backups/boot_plugins.txt"
+#define SPRX_LINE         "/dev_hdd0/plugins/sabertemp.sprx"
 #define HDD_TMP ASSETS "hddtest.tmp"
 #define HDD_TEST_BYTES (128ull * 1024ull * 1024ull)
 
@@ -142,6 +152,7 @@ static int g_hist_cpu[120], g_hist_rsx[120], g_hist_n;
 /* game temps */
 static StGameSession g_game;
 static int g_game_loaded;
+static int g_boot_enabled;
 static char g_game_msg[128];
 
 /* hdd check */
@@ -596,20 +607,22 @@ static int file_exists2(const char *path) {
 
 static void game_reload(void) {
     char *txt = read_file_capped(GAME_LOG_PATH, 1024 * 1024);
+    char *bp;
     g_game_loaded = 1;
     if (!txt) {
         memset(&g_game, 0, sizeof(g_game));
         g_game.peak_cpu = -1;
         g_game.peak_rsx = -1;
-        return;
+    } else {
+        st_game_parse(txt, &g_game);
+        free(txt);
     }
-    st_game_parse(txt, &g_game);
-    free(txt);
+    /* probe the boot entry state for the status line */
+    bp = read_file_capped(BOOT_PLUGINS_PATH, 64 * 1024);
+    g_boot_enabled = (bp && st_bootcfg_has_line(bp, SPRX_LINE)) ? 1 : 0;
+    free(bp);
 }
 
-/* Copy the bundled SPRX to /dev_hdd0/plugins and verify byte-for-byte.
- * The ONLY write outside USRDIR this app ever performs, and only on
- * an explicit button press. boot_plugins.txt is never touched. */
 /* Read a whole small file with its exact byte length (binary-safe). */
 static char *read_exact(const char *path, long *len_out) {
     FILE *f = fopen(path, "rb");
@@ -632,6 +645,173 @@ static char *read_exact(const char *path, long *len_out) {
     return buf;
 }
 
+/* ---------------- plugin install / remove ----------------
+ * The Game Temps screen manages the companion logger end to end:
+ * the SPRX file copy (verified byte-for-byte) and its line in
+ * /dev_hdd0/boot_plugins.txt. The boot file edit is the risky part
+ * - a corrupt boot_plugins.txt can break plugin loading - so it
+ * uses the SaberPlugins discipline: verified backup first, write
+ * via temp file + rename, readback byte-compare at every step, and
+ * restore from the backup on any mismatch. The pure text edits
+ * live in vitals.c (st_bootcfg_*) and are host-tested. */
+
+/* Length of a file, or -1 when it cannot be read. */
+static long file_len(const char *path) {
+    FILE *f = fopen(path, "rb");
+    long len;
+    if (!f) return -1;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    len = ftell(f);
+    fclose(f);
+    return len;
+}
+
+/* Write data to path via a sibling temp file + rename, verifying
+ * by readback byte-compare before and after the rename.
+ * 0 = the file on disk now holds exactly data[0..len). */
+static int write_verified(const char *path, const char *data, size_t len) {
+    char tmp[256];
+    FILE *out;
+    char *back;
+    long back_len = 0;
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    out = fopen(tmp, "wb");
+    if (!out) return -1;
+    if (len > 0 && fwrite(data, 1, len, out) != len) {
+        fclose(out);
+        remove(tmp);
+        return -1;
+    }
+    if (fclose(out) != 0) { remove(tmp); return -1; }
+    if (len == 0) {
+        if (file_len(tmp) != 0) { remove(tmp); return -1; }
+    } else {
+        back = read_exact(tmp, &back_len);
+        if (!back || back_len != (long)len ||
+            memcmp(back, data, len) != 0) {
+            free(back);
+            remove(tmp);
+            return -1;
+        }
+        free(back);
+    }
+    if (rename(tmp, path) != 0) { remove(tmp); return -1; }
+    if (file_len(path) != (long)len) return -1;
+    if (len > 0) {
+        back = read_exact(path, &back_len);
+        if (!back || back_len != (long)len ||
+            memcmp(back, data, len) != 0) {
+            free(back);
+            return -1;
+        }
+        free(back);
+    }
+    return 0;
+}
+
+/* Read a whole file as NUL-terminated text with its exact length.
+ * NULL on any failure (a missing file included). */
+static char *read_text_exact(const char *path, long *len_out) {
+    long len = 0;
+    char *raw = read_exact(path, &len);
+    char *txt;
+    if (!raw) return NULL;
+    txt = (char *)malloc((size_t)len + 1);
+    if (!txt) { free(raw); return NULL; }
+    memcpy(txt, raw, (size_t)len);
+    txt[len] = 0;
+    free(raw);
+    if (len_out) *len_out = len;
+    return txt;
+}
+
+/* Back up the current boot_plugins.txt into USRDIR/backups and
+ * verify the copy byte-for-byte. 0 = a verified backup is on disk. */
+static int boot_backup(const char *cur, long cur_len) {
+    mkdir(BOOT_BACKUP_DIR, 0777);
+    return write_verified(BOOT_BACKUP_PATH, cur, (size_t)cur_len);
+}
+
+/* Add the logger's line to boot_plugins.txt (backup first, verified
+ * write, restore on failure) and compose the result message. */
+static void boot_enable(void) {
+    long cur_len = 0;
+    char *cur = read_text_exact(BOOT_PLUGINS_PATH, &cur_len);
+    int existed = (cur != NULL);
+    char *newtxt;
+    size_t cap;
+    int r;
+    if (!cur && file_len(BOOT_PLUGINS_PATH) >= 0) {
+        /* The file exists but cannot be read whole (or holds an
+         * embedded NUL): never clobber a boot file we cannot see. */
+        snprintf(g_game_msg, sizeof(g_game_msg),
+                 "plugin file installed, but boot_plugins.txt could not be read - not enabling");
+        st_logf("sprx install: boot_plugins.txt unreadable, not touched");
+        return;
+    }
+    if (cur && (long)strlen(cur) != cur_len) {
+        free(cur);
+        snprintf(g_game_msg, sizeof(g_game_msg),
+                 "plugin file installed, but boot_plugins.txt looks corrupt - not enabling");
+        st_logf("sprx install: boot_plugins.txt has embedded NUL, not touched");
+        return;
+    }
+    if (!cur) {
+        /* No boot_plugins.txt yet: start from the format Rich's
+         * console uses - a leading blank CRLF line, then paths. */
+        cur = (char *)malloc(3);
+        if (!cur) {
+            snprintf(g_game_msg, sizeof(g_game_msg),
+                     "plugin file installed - out of memory editing boot_plugins.txt");
+            return;
+        }
+        memcpy(cur, "\r\n", 3);
+        cur_len = 2;
+    }
+    if (existed && boot_backup(cur, cur_len) != 0) {
+        snprintf(g_game_msg, sizeof(g_game_msg),
+                 "plugin file installed, but the boot_plugins.txt backup failed - not enabling");
+        free(cur);
+        st_logf("sprx install: backup failed, boot entry not touched");
+        return;
+    }
+    cap = (size_t)cur_len + strlen(SPRX_LINE) + 4;
+    newtxt = (char *)malloc(cap);
+    if (!newtxt) {
+        free(cur);
+        snprintf(g_game_msg, sizeof(g_game_msg),
+                 "plugin file installed - out of memory editing boot_plugins.txt");
+        return;
+    }
+    r = st_bootcfg_add_line(cur, SPRX_LINE, newtxt, cap);
+    if (r == 0) {
+        g_boot_enabled = 1;
+        snprintf(g_game_msg, sizeof(g_game_msg),
+                 "plugin installed + already enabled in boot_plugins.txt - reboot to load");
+    } else if (r < 0) {
+        snprintf(g_game_msg, sizeof(g_game_msg),
+                 "plugin file installed, but boot_plugins.txt was not edited (too large?)");
+    } else if (write_verified(BOOT_PLUGINS_PATH, newtxt,
+                              strlen(newtxt)) != 0) {
+        /* put the original bytes back (or drop the file we made) */
+        if (existed)
+            (void)write_verified(BOOT_PLUGINS_PATH, cur, (size_t)cur_len);
+        else
+            remove(BOOT_PLUGINS_PATH);
+        snprintf(g_game_msg, sizeof(g_game_msg),
+                 "boot_plugins.txt write FAILED - original restored, plugin NOT enabled");
+    } else {
+        g_boot_enabled = 1;
+        snprintf(g_game_msg, sizeof(g_game_msg),
+                 "plugin installed + enabled in boot_plugins.txt - REBOOT to start logging");
+    }
+    free(newtxt);
+    free(cur);
+    st_logf("sprx install: %s", g_game_msg);
+}
+
+/* Copy the bundled SPRX to /dev_hdd0/plugins and verify it
+ * byte-for-byte, then enable its boot entry. */
 static void sprx_install(void) {
     long len = 0, back_len = 0;
     char *src = read_exact(ASSETS "sabertemp.sprx", &len);
@@ -657,15 +837,82 @@ static void sprx_install(void) {
     }
     fclose(out);
     back = read_exact(SPRX_DEST, &back_len);
-    if (back && back_len == len && memcmp(src, back, (size_t)len) == 0)
+    if (!back || back_len != len || memcmp(src, back, (size_t)len) != 0) {
+        free(back);
+        free(src);
         snprintf(g_game_msg, sizeof(g_game_msg),
-                 "installed + verified: %s (%ld bytes)", SPRX_DEST, len);
-    else
-        snprintf(g_game_msg, sizeof(g_game_msg),
-                 "installed but VERIFY FAILED - do not enable it");
+                 "installed but VERIFY FAILED - not enabling it");
+        st_logf("sprx install: %s", g_game_msg);
+        return;
+    }
     free(back);
     free(src);
-    st_logf("sprx install: %s", g_game_msg);
+    boot_enable();
+}
+
+/* Remove the logger: its boot_plugins.txt line first (same backup /
+ * verified-write discipline), then the SPRX file itself, so no boot
+ * state ever points at a deleted plugin. */
+static void sprx_remove(void) {
+    long cur_len = 0;
+    char *cur = read_text_exact(BOOT_PLUGINS_PATH, &cur_len);
+    int line_removed = 0, file_removed = 0;
+    if (!cur && file_len(BOOT_PLUGINS_PATH) >= 0) {
+        /* Exists but unreadable: leave both the boot entry and the
+         * plugin file alone rather than half-remove the logger. */
+        snprintf(g_game_msg, sizeof(g_game_msg),
+                 "boot_plugins.txt could not be read - nothing removed");
+        st_logf("sprx remove: %s", g_game_msg);
+        return;
+    }
+    if (cur && (long)strlen(cur) != cur_len) {
+        free(cur);
+        snprintf(g_game_msg, sizeof(g_game_msg),
+                 "boot_plugins.txt looks corrupt - nothing removed");
+        st_logf("sprx remove: %s", g_game_msg);
+        return;
+    }
+    if (cur) {
+        char *newtxt = (char *)malloc((size_t)cur_len + 1);
+        if (newtxt) {
+            int r = st_bootcfg_remove_line(cur, SPRX_LINE, newtxt,
+                                           (size_t)cur_len + 1);
+            if (r > 0) {
+                if (boot_backup(cur, cur_len) != 0) {
+                    snprintf(g_game_msg, sizeof(g_game_msg),
+                             "boot_plugins.txt backup failed - not removing");
+                    free(newtxt);
+                    free(cur);
+                    st_logf("sprx remove: %s", g_game_msg);
+                    return;
+                }
+                if (write_verified(BOOT_PLUGINS_PATH, newtxt,
+                                   strlen(newtxt)) != 0) {
+                    (void)write_verified(BOOT_PLUGINS_PATH, cur,
+                                         (size_t)cur_len);
+                    snprintf(g_game_msg, sizeof(g_game_msg),
+                             "boot_plugins.txt write FAILED - original restored");
+                    free(newtxt);
+                    free(cur);
+                    st_logf("sprx remove: %s", g_game_msg);
+                    return;
+                }
+                line_removed = 1;
+            }
+            free(newtxt);
+        }
+        free(cur);
+    }
+    if (remove(SPRX_DEST) == 0) file_removed = 1;
+    if (line_removed || file_removed) {
+        g_boot_enabled = 0;
+        snprintf(g_game_msg, sizeof(g_game_msg),
+                 "logger removed - REBOOT to unload it");
+    } else {
+        snprintf(g_game_msg, sizeof(g_game_msg),
+                 "logger was not installed");
+    }
+    st_logf("sprx remove: %s", g_game_msg);
 }
 
 static void draw_game(SDL_Surface *s) {
@@ -697,14 +944,17 @@ static void draw_game(SDL_Surface *s) {
              file_exists2(SPRX_DEST) ? "installed in /dev_hdd0/plugins"
                                      : "not installed");
     ui_text(s, 48, y, 26, COL_TEXT, line); y += 40;
+    snprintf(line, sizeof(line), "BOOT ENTRY     %s",
+             g_boot_enabled ? "enabled in boot_plugins.txt" : "not enabled");
+    ui_text(s, 48, y, 26, COL_TEXT, line); y += 40;
     snprintf(line, sizeof(line), "LOG FILE       %s",
              file_exists2(GAME_LOG_PATH) ? GAME_LOG_PATH : "none yet");
     ui_text(s, 48, y, 26, COL_TEXT, line); y += 52;
     ui_text(s, 48, y, 18, COL_DIM,
-            "X: install/update the plugin file - TRIANGLE: re-read the log - CIRCLE: back");
+            "X: install/update + enable - SQUARE: remove - TRIANGLE: re-read the log - CIRCLE: back");
     y += 30;
-    ui_text(s, 48, y, 18, COL_WARN,
-            "After installing, enable sabertemp.sprx in SaberPlugins, then play a game.");
+    ui_text(s, 48, y, 18, COL_DIM,
+            "Install copies the logger and enables its boot entry here - it starts on the next reboot.");
     y += 30;
     if (g_game_msg[0]) ui_text(s, 48, y, 18, COL_ACCENT, g_game_msg);
 }
@@ -952,6 +1202,7 @@ static void handle_input(Uint32 pressed) {
         break;
     case SCR_GAME:
         if (pressed & B_CROSS) sprx_install();
+        if (pressed & B_SQUARE) sprx_remove();
         if (pressed & B_TRI) game_reload();
         if (pressed & B_CIRCLE) g_screen = SCR_DASH;
         break;

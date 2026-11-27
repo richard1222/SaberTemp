@@ -23,7 +23,28 @@ pkg: $(TARGET).pkg
 $(TARGET).elf: $(OBJECTS) Makefile
 	$(CC) $(LDFLAGS) $(OBJECTS) $(LDLIBS) -o $@
 PACKAGE_ASSETS := $(shell find $(PKGFILES) -type f 2>/dev/null)
-$(TARGET).pkg: $(TARGET).self Makefile $(ICON0) $(PACKAGE_ASSETS) $(SFOXML)
+# The Game Temps logger plugin: built by sprx/build_sprx.sh (a
+# hand-rolled PRX route - this SDK install has no PRX build rules)
+# and bundled into USRDIR, where the Game Temps screen installs it
+# from. The .sprx in sprx/build is the build product; the copy in
+# local/package is what ships in the PKG. (Variables must be set
+# before the .pkg rule below - make expands prerequisites at
+# parse time.)
+ST_SPRX_BIN := $(CURDIR)/sprx/build/sabertemp.sprx
+BUNDLED_SPRX := $(PKGFILES)/USRDIR/sabertemp.sprx
+# The bundled sprx has its own copy rule below; keep it out of the
+# generic assets list or that list's empty recipe would override
+# the copy rule once the file exists.
+PACKAGE_ASSETS := $(filter-out $(BUNDLED_SPRX),$(PACKAGE_ASSETS))
+$(TARGET).pkg: $(TARGET).self Makefile $(ICON0) $(PACKAGE_ASSETS) $(SFOXML) $(BUNDLED_SPRX)
+.PHONY: sprx
+sprx:
+	cd sprx && bash build_sprx.sh
+$(ST_SPRX_BIN): sprx/sabertemp.c sprx/prx_glue.S sprx/prx.ld sprx/make_sprx.py sprx/build_sprx.sh
+	cd sprx && bash build_sprx.sh
+$(BUNDLED_SPRX): $(ST_SPRX_BIN)
+	mkdir -p $(PKGFILES)/USRDIR
+	cp $(ST_SPRX_BIN) $(BUNDLED_SPRX)
 $(SFOXML): src/version.h tools/make_sfo_xml.py $(PS3DEV)/bin/sfo.xml
 	python3 tools/make_sfo_xml.py src/version.h $(PS3DEV)/bin/sfo.xml $@
 # Assets are data, so do not search SDK executable/%.o implicit rules for them.

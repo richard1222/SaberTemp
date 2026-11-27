@@ -144,6 +144,73 @@ static void test_game(void) {
     st_game_parse(NULL, &g);      CHECK(g.found == 0);
 }
 
+static void test_bootcfg(void) {
+    const char *line = "/dev_hdd0/plugins/sabertemp.sprx";
+    /* Rich's real boot_plugins.txt shape: CRLF blank first line,
+     * then LF-terminated paths, no trailing blank */
+    const char *real =
+        "\r\n"
+        "/dev_hdd0/plugins/webftp_server.sprx\n"
+        "/dev_hdd0/plugins/ds45pad/ds45pad_vsh.sprx\n";
+    char out[512];
+    /* has_line */
+    CHECK(st_bootcfg_has_line(real, "/dev_hdd0/plugins/webftp_server.sprx") == 1);
+    CHECK(st_bootcfg_has_line(real, line) == 0);
+    CHECK(st_bootcfg_has_line("/dev_hdd0/plugins/sabertemp.sprx\r\n", line) == 1); /* CRLF */
+    CHECK(st_bootcfg_has_line("/dev_hdd0/plugins/sabertemp.sprx", line) == 1);    /* no trailing NL */
+    CHECK(st_bootcfg_has_line("/dev_hdd0/plugins/sabertemp.sprx.bak\n", line) == 0); /* no substring */
+    CHECK(st_bootcfg_has_line("x/dev_hdd0/plugins/sabertemp.sprx\n", line) == 0);
+    CHECK(st_bootcfg_has_line("", line) == 0);
+    CHECK(st_bootcfg_has_line(NULL, line) == 0);
+    /* add: appends after the last line, prefix byte-identical */
+    CHECK(st_bootcfg_add_line(real, line, out, sizeof(out)) == 1);
+    CHECK(strncmp(out, real, strlen(real)) == 0);
+    CHECK_STR(out + strlen(real), "/dev_hdd0/plugins/sabertemp.sprx\n");
+    CHECK(st_bootcfg_has_line(out, line) == 1);
+    /* add: already present -> 0 and an unchanged copy */
+    CHECK(st_bootcfg_has_line(out, "/dev_hdd0/plugins/webftp_server.sprx") == 1);
+    {
+        char before[512];
+        strcpy(before, out);
+        CHECK(st_bootcfg_add_line(out, line, out, sizeof(out)) == 0);
+        CHECK_STR(out, before);
+    }
+    /* add: empty file, and file without trailing newline */
+    CHECK(st_bootcfg_add_line("", line, out, sizeof(out)) == 1);
+    CHECK_STR(out, "/dev_hdd0/plugins/sabertemp.sprx\n");
+    CHECK(st_bootcfg_add_line("abc", line, out, sizeof(out)) == 1);
+    CHECK_STR(out, "abc\n/dev_hdd0/plugins/sabertemp.sprx\n");
+    /* add: too-small buffer -> -1 */
+    CHECK(st_bootcfg_add_line(real, line, out, 16) == -1);
+    CHECK(st_bootcfg_add_line(real, line, NULL, sizeof(out)) == -1);
+    /* remove: drops exactly our line, the rest byte-identical */
+    {
+        const char *with =
+            "\r\n"
+            "/dev_hdd0/plugins/webftp_server.sprx\n"
+            "/dev_hdd0/plugins/sabertemp.sprx\n"
+            "/dev_hdd0/plugins/ds45pad/ds45pad_vsh.sprx\n";
+        CHECK(st_bootcfg_remove_line(with, line, out, sizeof(out)) == 1);
+        CHECK_STR(out, real);
+    }
+    /* remove: CRLF line and a line at EOF without newline */
+    CHECK(st_bootcfg_remove_line("a\r\n/dev_hdd0/plugins/sabertemp.sprx\r\nb\n",
+                                 line, out, sizeof(out)) == 1);
+    CHECK_STR(out, "a\r\nb\n");
+    CHECK(st_bootcfg_remove_line("a\n/dev_hdd0/plugins/sabertemp.sprx",
+                                 line, out, sizeof(out)) == 1);
+    CHECK_STR(out, "a\n");
+    /* remove: duplicates all go */
+    CHECK(st_bootcfg_remove_line("/dev_hdd0/plugins/sabertemp.sprx\n"
+                                 "/dev_hdd0/plugins/sabertemp.sprx\n",
+                                 line, out, sizeof(out)) == 1);
+    CHECK_STR(out, "");
+    /* remove: absent -> 0 and an unchanged copy */
+    CHECK(st_bootcfg_remove_line(real, line, out, sizeof(out)) == 0);
+    CHECK_STR(out, real);
+    CHECK(st_bootcfg_remove_line(real, line, out, 8) == -1);
+}
+
 static void test_speed_chk(void) {
     char b[64];
     CHECK(st_speed_x100(0, 1000) == 0);
@@ -189,6 +256,7 @@ int main(void) {
     test_fmt();
     test_stress();
     test_game();
+    test_bootcfg();
     test_speed_chk();
     printf("test_vitals: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
