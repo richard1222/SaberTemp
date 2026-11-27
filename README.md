@@ -1,6 +1,6 @@
 # SaberTemp
 
-SaberTemp v1.01 - by Richard (Saber)
+SaberTemp v1.02 - by Richard (Saber)
 
 WHAT IT IS
 SaberTemp is a stability tester for overclocked PS3s. Overclocking with Evilnat is easy - knowing whether your overclock is actually stable and safe is the hard part. SaberTemp answers that: it stresses your console while watching its temperatures, and tells you whether your clocks held up.

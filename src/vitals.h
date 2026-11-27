@@ -121,6 +121,42 @@ int st_bootcfg_add_line(const char *text, const char *line,
 int st_bootcfg_remove_line(const char *text, const char *line,
                            char *out, size_t cap);
 
+/* ---- verified file write ----
+ * st_write_verified() puts data[0..len) into path and proves by
+ * readback byte-compare that the file on disk holds exactly those
+ * bytes. The bytes are staged in a sibling temp file ("<path>.tmp")
+ * and verified there first; the destination itself is then written
+ * DIRECTLY (fopen "wb" + fwrite + fflush + fclose) and verified
+ * again. It deliberately never rename()s over the destination:
+ * lv2's rename refuses to replace an existing file, which is what
+ * broke the boot_plugins.txt edit in SaberTemp v1.01 - the backup
+ * copy (fresh destination) succeeded through the same code while
+ * the live file (existing destination) failed at the rename, and
+ * the console's directory timestamps showed the temp file had been
+ * created and removed in /dev_hdd0 without the target ever being
+ * touched. Callers keep a verified backup of the previous content
+ * and pass it back through this function to restore on failure.
+ * Returns 0 on success; on failure returns one of the ST_WV_*
+ * step codes below (negative) and, when errno_out is not NULL,
+ * stores the errno captured at the failing call (0 when the step
+ * is a verify mismatch rather than a failed call). */
+#define ST_WV_OK          0
+#define ST_WV_PATH     (-1)  /* bad arguments / path too long */
+#define ST_WV_TMP_OPEN (-2)  /* could not create the temp file */
+#define ST_WV_TMP_WRITE (-3) /* short write to the temp file */
+#define ST_WV_TMP_CLOSE (-4) /* fclose of the temp file failed */
+#define ST_WV_TMP_VERIFY (-5) /* temp readback mismatch */
+#define ST_WV_OPEN     (-6)  /* could not open the destination */
+#define ST_WV_WRITE    (-7)  /* short write to the destination */
+#define ST_WV_FLUSH    (-8)  /* fflush of the destination failed */
+#define ST_WV_CLOSE    (-9)  /* fclose of the destination failed */
+#define ST_WV_VERIFY   (-10) /* destination readback mismatch */
+int st_write_verified(const char *path, const char *data, size_t len,
+                      int *errno_out);
+/* Short stable name for a step code ("tmp-open", "write", ...),
+ * for logs and on-screen failure messages. Never NULL. */
+const char *st_wv_step_name(int rc);
+
 /* ---- HDD speed math ---- */
 /* Megabytes per second, 2-decimal fixed point x100 (e.g. 1234 = 12.34).
  * Zero time or zero bytes -> 0. */

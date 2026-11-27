@@ -10,8 +10,21 @@
  * adds/removes its line in /dev_hdd0/boot_plugins.txt. That edit
  * follows the SaberPlugins discipline: the current file is backed
  * up to USRDIR/backups and readback-verified first, the new text
- * is written via a temp file + rename, read back and byte-compared,
- * and restored from the backup on any mismatch.
+ * is staged in a temp file and verified there, then written to the
+ * destination directly, read back and byte-compared, and restored
+ * from the backup on any mismatch.
+ *
+ * v1.01 wrote the destination via temp file + rename() and the
+ * edit FAILED on Rich's console: lv2's rename will not replace an
+ * existing file. The console evidence was unambiguous - the
+ * backup copy, whose destination did not exist yet, went through
+ * the identical code and succeeded, the SPRX copy (a direct
+ * write) succeeded, the live boot_plugins.txt kept its old bytes
+ * and mtime, and the /dev_hdd0 directory mtime showed the temp
+ * file had been created and removed around it. v1.02's writer
+ * (st_write_verified in vitals.c) never renames over the target,
+ * and logs the exact failing step + errno so any future failure
+ * is self-diagnosing.
  *
  * Rendering: Neon Lounge's display stack (native RSX flip of a
  * 1280x720 SDL canvas) and its ui.c primitives, reused unchanged.
@@ -650,10 +663,13 @@ static char *read_exact(const char *path, long *len_out) {
  * the SPRX file copy (verified byte-for-byte) and its line in
  * /dev_hdd0/boot_plugins.txt. The boot file edit is the risky part
  * - a corrupt boot_plugins.txt can break plugin loading - so it
- * uses the SaberPlugins discipline: verified backup first, write
- * via temp file + rename, readback byte-compare at every step, and
- * restore from the backup on any mismatch. The pure text edits
- * live in vitals.c (st_bootcfg_*) and are host-tested. */
+ * uses the SaberPlugins discipline: verified backup first, the new
+ * bytes staged + verified in a temp file, the destination written
+ * directly (never rename()d over - lv2 rename refuses to replace
+ * an existing file; that was the v1.01 failure), readback
+ * byte-compare, and restore from the backup on any mismatch. The
+ * pure text edits and the writer live in vitals.c (st_bootcfg_*,
+ * st_write_verified) and are host-tested. */
 
 /* Length of a file, or -1 when it cannot be read. */
 static long file_len(const char *path) {
@@ -666,47 +682,30 @@ static long file_len(const char *path) {
     return len;
 }
 
-/* Write data to path via a sibling temp file + rename, verifying
- * by readback byte-compare before and after the rename.
- * 0 = the file on disk now holds exactly data[0..len). */
+/* Detail of the most recent write_verified failure ("step write,
+ * errno 5 (Input/output error)"), composed for st.log and the
+ * on-screen message so a failed install says exactly what broke. */
+static char g_wv_detail[64] = "";
+
+/* Write data to path and verify by readback byte-compare.
+ * 0 = the file on disk now holds exactly data[0..len).
+ * Thin wrapper over st_write_verified (vitals.c): the writer
+ * stages + verifies the bytes in a sibling temp file, then writes
+ * the destination DIRECTLY - v1.01's rename()-over-the-target
+ * failed on lv2 whenever the file already existed. Every failure
+ * is logged here with its step and errno. */
 static int write_verified(const char *path, const char *data, size_t len) {
-    char tmp[256];
-    FILE *out;
-    char *back;
-    long back_len = 0;
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    out = fopen(tmp, "wb");
-    if (!out) return -1;
-    if (len > 0 && fwrite(data, 1, len, out) != len) {
-        fclose(out);
-        remove(tmp);
-        return -1;
+    int err = 0;
+    int rc = st_write_verified(path, data, len, &err);
+    if (rc == 0) {
+        g_wv_detail[0] = 0;
+        return 0;
     }
-    if (fclose(out) != 0) { remove(tmp); return -1; }
-    if (len == 0) {
-        if (file_len(tmp) != 0) { remove(tmp); return -1; }
-    } else {
-        back = read_exact(tmp, &back_len);
-        if (!back || back_len != (long)len ||
-            memcmp(back, data, len) != 0) {
-            free(back);
-            remove(tmp);
-            return -1;
-        }
-        free(back);
-    }
-    if (rename(tmp, path) != 0) { remove(tmp); return -1; }
-    if (file_len(path) != (long)len) return -1;
-    if (len > 0) {
-        back = read_exact(path, &back_len);
-        if (!back || back_len != (long)len ||
-            memcmp(back, data, len) != 0) {
-            free(back);
-            return -1;
-        }
-        free(back);
-    }
-    return 0;
+    snprintf(g_wv_detail, sizeof(g_wv_detail), "step %s, errno %d (%s)",
+             st_wv_step_name(rc), err,
+             err ? strerror(err) : "verify mismatch");
+    st_logf("write_verified %s FAILED: %s", path, g_wv_detail);
+    return -1;
 }
 
 /* Read a whole file as NUL-terminated text with its exact length.
@@ -770,7 +769,8 @@ static void boot_enable(void) {
     }
     if (existed && boot_backup(cur, cur_len) != 0) {
         snprintf(g_game_msg, sizeof(g_game_msg),
-                 "plugin file installed, but the boot_plugins.txt backup failed - not enabling");
+                 "plugin file installed, but the backup failed (%.44s) - not enabling",
+                 g_wv_detail);
         free(cur);
         st_logf("sprx install: backup failed, boot entry not touched");
         return;
@@ -793,13 +793,24 @@ static void boot_enable(void) {
                  "plugin file installed, but boot_plugins.txt was not edited (too large?)");
     } else if (write_verified(BOOT_PLUGINS_PATH, newtxt,
                               strlen(newtxt)) != 0) {
+        /* Save the failure detail first: the restore write below
+         * overwrites g_wv_detail with its own result. */
+        char detail[64];
+        int restored = 1;
+        snprintf(detail, sizeof(detail), "%s", g_wv_detail);
         /* put the original bytes back (or drop the file we made) */
         if (existed)
-            (void)write_verified(BOOT_PLUGINS_PATH, cur, (size_t)cur_len);
+            restored = (write_verified(BOOT_PLUGINS_PATH, cur,
+                                       (size_t)cur_len) == 0);
         else
             remove(BOOT_PLUGINS_PATH);
-        snprintf(g_game_msg, sizeof(g_game_msg),
-                 "boot_plugins.txt write FAILED - original restored, plugin NOT enabled");
+        if (restored)
+            snprintf(g_game_msg, sizeof(g_game_msg),
+                     "boot_plugins.txt write FAILED (%.44s) - original restored, plugin NOT enabled",
+                     detail);
+        else
+            snprintf(g_game_msg, sizeof(g_game_msg),
+                     "boot_plugins.txt write + restore FAILED - verified backup is in the app folder");
     } else {
         g_boot_enabled = 1;
         snprintf(g_game_msg, sizeof(g_game_msg),
@@ -880,7 +891,8 @@ static void sprx_remove(void) {
             if (r > 0) {
                 if (boot_backup(cur, cur_len) != 0) {
                     snprintf(g_game_msg, sizeof(g_game_msg),
-                             "boot_plugins.txt backup failed - not removing");
+                             "boot_plugins.txt backup failed (%.44s) - not removing",
+                             g_wv_detail);
                     free(newtxt);
                     free(cur);
                     st_logf("sprx remove: %s", g_game_msg);
@@ -888,10 +900,18 @@ static void sprx_remove(void) {
                 }
                 if (write_verified(BOOT_PLUGINS_PATH, newtxt,
                                    strlen(newtxt)) != 0) {
-                    (void)write_verified(BOOT_PLUGINS_PATH, cur,
-                                         (size_t)cur_len);
-                    snprintf(g_game_msg, sizeof(g_game_msg),
-                             "boot_plugins.txt write FAILED - original restored");
+                    char detail[64];
+                    int restored;
+                    snprintf(detail, sizeof(detail), "%s", g_wv_detail);
+                    restored = (write_verified(BOOT_PLUGINS_PATH, cur,
+                                               (size_t)cur_len) == 0);
+                    if (restored)
+                        snprintf(g_game_msg, sizeof(g_game_msg),
+                                 "boot_plugins.txt write FAILED (%.44s) - original restored",
+                                 detail);
+                    else
+                        snprintf(g_game_msg, sizeof(g_game_msg),
+                                 "boot_plugins.txt write + restore FAILED - verified backup is in the app folder");
                     free(newtxt);
                     free(cur);
                     st_logf("sprx remove: %s", g_game_msg);

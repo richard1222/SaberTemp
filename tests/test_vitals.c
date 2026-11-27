@@ -251,12 +251,77 @@ static void test_speed_chk(void) {
     CHECK(st_chk_memory(0) == ST_CHK_NA);
 }
 
+static long slurp(const char *path, char *buf, size_t cap) {
+    FILE *f = fopen(path, "rb");
+    long len;
+    if (!f) return -1;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    len = ftell(f);
+    if (len < 0 || (size_t)len + 1 > cap) { fclose(f); return -1; }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
+    if (len > 0 && fread(buf, 1, (size_t)len, f) != (size_t)len) {
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+    buf[len] = 0;
+    return len;
+}
+
+static void test_write_verified(void) {
+    const char *path = "build/test_wv_target.txt";
+    /* Rich's real boot_plugins.txt, before and after the install */
+    const char *v1 = "\r\n"
+        "/dev_hdd0/plugins/webftp_server.sprx\n"
+        "/dev_hdd0/plugins/ds45pad/ds45pad_vsh.sprx\n";
+    const char *v2 = "\r\n"
+        "/dev_hdd0/plugins/webftp_server.sprx\n"
+        "/dev_hdd0/plugins/ds45pad/ds45pad_vsh.sprx\n"
+        "/dev_hdd0/plugins/sabertemp.sprx\n";
+    char buf[256];
+    int err = -1;
+    /* fresh write: destination does not exist yet (v1.01's backup
+     * copy took this path and worked) */
+    remove(path);
+    CHECK(st_write_verified(path, v1, strlen(v1), &err) == 0);
+    CHECK(slurp(path, buf, sizeof(buf)) == (long)strlen(v1));
+    CHECK_STR(buf, v1);
+    /* THE v1.01 regression: overwrite an EXISTING file. The old
+     * writer renamed the temp over the destination and lv2
+     * refused; the new writer must land the new bytes in place. */
+    CHECK(st_write_verified(path, v2, strlen(v2), &err) == 0);
+    CHECK(slurp(path, buf, sizeof(buf)) == (long)strlen(v2));
+    CHECK_STR(buf, v2);
+    /* restore shape: overwrite again with the shorter original */
+    CHECK(st_write_verified(path, v1, strlen(v1), &err) == 0);
+    CHECK(slurp(path, buf, sizeof(buf)) == (long)strlen(v1));
+    CHECK_STR(buf, v1);
+    /* zero-length write produces an empty file */
+    CHECK(st_write_verified(path, "", 0, &err) == 0);
+    CHECK(slurp(path, buf, sizeof(buf)) == 0);
+    /* missing directory: clean failure at the temp-open step,
+     * with the errno captured for the log/message */
+    err = 0;
+    CHECK(st_write_verified("build/no_such_dir_xyz/f.txt",
+                            v1, strlen(v1), &err) == ST_WV_TMP_OPEN);
+    CHECK(err != 0);
+    /* bad arguments */
+    CHECK(st_write_verified(NULL, v1, 3, &err) == ST_WV_PATH);
+    CHECK(st_write_verified(path, NULL, 3, &err) == ST_WV_PATH);
+    /* step names for the failure messages */
+    CHECK_STR(st_wv_step_name(ST_WV_WRITE), "write");
+    CHECK_STR(st_wv_step_name(ST_WV_TMP_OPEN), "tmp-open");
+    CHECK_STR(st_wv_step_name(12345), "unknown");
+    remove(path);
+}
+
 int main(void) {
     test_oc();
     test_fmt();
     test_stress();
     test_game();
     test_bootcfg();
+    test_write_verified();
     test_speed_chk();
     printf("test_vitals: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

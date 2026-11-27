@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <errno.h>
 
 /* ---------------- overclock.txt ---------------- */
 
@@ -319,6 +320,124 @@ int st_bootcfg_remove_line(const char *text, const char *line,
     if (w + 1 > cap) return -1;
     out[w] = 0;
     return removed ? 1 : 0;
+}
+
+/* ---------------- verified file write ---------------- */
+
+/* Read a whole file back and byte-compare it against data[0..len).
+ * 1 = the file holds exactly those bytes. Deliberately duplicated
+ * in miniature from the app's reader: this module stays free of
+ * app globals so the host tests link it standalone. */
+static int wv_file_matches(const char *path, const char *data, size_t len) {
+    FILE *f = fopen(path, "rb");
+    char *buf;
+    long flen;
+    int ok = 0;
+    if (!f) return 0;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
+    flen = ftell(f);
+    if (flen < 0 || (size_t)flen != len) { fclose(f); return 0; }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return 0; }
+    if (len == 0) { fclose(f); return 1; }
+    buf = (char *)malloc(len);
+    if (!buf) { fclose(f); return 0; }
+    if (fread(buf, 1, len, f) == len && memcmp(buf, data, len) == 0)
+        ok = 1;
+    free(buf);
+    fclose(f);
+    return ok;
+}
+
+/* Write data[0..len) to an already-open stream with every step
+ * checked. Returns 0 or the first failing step's code; captures
+ * errno into *err at the failing call. */
+static int wv_write_stream(FILE *out, const char *data, size_t len,
+                           int step_write, int step_flush, int step_close,
+                           int *err) {
+    if (len > 0 && fwrite(data, 1, len, out) != len) {
+        *err = errno;
+        fclose(out);
+        return step_write;
+    }
+    if (fflush(out) != 0) {
+        *err = errno;
+        fclose(out);
+        return step_flush;
+    }
+    if (fclose(out) != 0) {
+        *err = errno;
+        return step_close;
+    }
+    return 0;
+}
+
+int st_write_verified(const char *path, const char *data, size_t len,
+                      int *errno_out) {
+    char tmp[512];
+    FILE *out;
+    int err = 0, rc;
+    if (errno_out) *errno_out = 0;
+    if (!path || (!data && len > 0)) return ST_WV_PATH;
+    if (strlen(path) + 5 > sizeof(tmp)) return ST_WV_PATH;
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+
+    /* Stage the exact bytes in a sibling temp file and prove them
+     * by readback BEFORE the destination is touched. */
+    out = fopen(tmp, "wb");
+    if (!out) {
+        if (errno_out) *errno_out = errno;
+        return ST_WV_TMP_OPEN;
+    }
+    rc = wv_write_stream(out, data, len,
+                         ST_WV_TMP_WRITE, ST_WV_TMP_WRITE, ST_WV_TMP_CLOSE,
+                         &err);
+    if (rc != 0) {
+        if (errno_out) *errno_out = err;
+        remove(tmp);
+        return rc;
+    }
+    if (!wv_file_matches(tmp, data, len)) {
+        remove(tmp);
+        return ST_WV_TMP_VERIFY;
+    }
+
+    /* Write the destination directly. (v1.01 renamed the temp over
+     * the destination here; lv2 rename() will not replace an
+     * existing file, so the edit failed whenever the target
+     * already existed - i.e. always, for boot_plugins.txt.) */
+    out = fopen(path, "wb");
+    if (!out) {
+        if (errno_out) *errno_out = errno;
+        remove(tmp);
+        return ST_WV_OPEN;
+    }
+    rc = wv_write_stream(out, data, len,
+                         ST_WV_WRITE, ST_WV_FLUSH, ST_WV_CLOSE, &err);
+    if (rc != 0) {
+        if (errno_out) *errno_out = err;
+        remove(tmp);
+        return rc;
+    }
+    remove(tmp);
+    if (!wv_file_matches(path, data, len)) return ST_WV_VERIFY;
+    return ST_WV_OK;
+}
+
+const char *st_wv_step_name(int rc) {
+    switch (rc) {
+    case ST_WV_OK:         return "ok";
+    case ST_WV_PATH:       return "bad-path";
+    case ST_WV_TMP_OPEN:   return "tmp-open";
+    case ST_WV_TMP_WRITE:  return "tmp-write";
+    case ST_WV_TMP_CLOSE:  return "tmp-close";
+    case ST_WV_TMP_VERIFY: return "tmp-verify";
+    case ST_WV_OPEN:       return "open";
+    case ST_WV_WRITE:      return "write";
+    case ST_WV_FLUSH:      return "flush";
+    case ST_WV_CLOSE:      return "close";
+    case ST_WV_VERIFY:     return "verify";
+    default:               return "unknown";
+    }
 }
 
 /* ---------------- HDD speed ---------------- */
