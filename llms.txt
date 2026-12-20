@@ -1,0 +1,17 @@
+# SaberTemp
+
+> Stability tester for overclocked PS3s; stresses console while watching temperatures. Agent entry point: read README.md for full content and credits, AGENTS.md for working rules, and this file for the map. Hardware-test status is only what README/docs explicitly state; never claim untested builds work.
+
+## Start here
+
+- [README.md](README.md): full project description, instructions, status and credits
+- [AGENTS.md](AGENTS.md): rules for scanning/coding agents working in this repo
+- [Makefile](Makefile): repository path
+- [src](src): repository path
+- [sprx](sprx): repository path
+- [tests](tests): repository path
+- [tools](tools): repository path
+
+## Optional
+
+- [GitHub repository](https://github.com/richard1222/SaberTemp): source, issues and releases
