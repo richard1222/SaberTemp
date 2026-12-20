@@ -41,3 +41,8 @@ reads it, and the SDK's fself wraps it as `USRDIR/sabertemp.sprx`.
 
 by Richard (Saber). Temperature/fan lv2 calls follow the pattern
 used by IRISMAN (aldostools); display stack shared with Neon Lounge.
+
+## Community
+
+- Discord server: https://discord.gg/kxjXMva2NG
+- Discord: unosdoppleganger
